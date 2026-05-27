@@ -65,10 +65,8 @@ jobs:
         if: steps.detect.outputs.labs != ''
         shell: bash
         run: |
-          mkdir -p __grader
-          cd __grader
-          npm init -y >/dev/null
-          npm install --silent js-yaml@4
+          cd __teacher/scripts
+          npm install --silent --no-audit --no-fund
 
       - name: Grade each changed lab
         if: steps.detect.outputs.labs != ''
