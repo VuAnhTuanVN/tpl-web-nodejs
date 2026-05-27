@@ -1,0 +1,158 @@
+name: Auto Grade
+
+# Chay moi lan SV push len bat ki nhanh nao.
+# CHU Y: SV KHONG sua file nay.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+concurrency:
+  group: grade-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COURSE: web-nodejs
+  TEACHER_REPO: VuAnhTuanVN/teacher-central
+  CENTRAL_DISPATCH_REPO: VuAnhTuanVN/teacher-central
+
+jobs:
+  grade:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout student repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed labs
+        id: detect
+        shell: bash
+        run: |
+          set -e
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            CHANGED=$(git diff --name-only HEAD~1 HEAD | grep -oE '^lab[0-9]+-[a-z0-9-]+' | sort -u || true)
+          else
+            CHANGED=$(ls -d lab[0-9]*-* 2>/dev/null | sort -u || true)
+          fi
+          if [ -z "$CHANGED" ]; then
+            # Lan push dau (init repo) - cham tat ca lab co san
+            CHANGED=$(ls -d lab[0-9]*-* 2>/dev/null | sort -u || true)
+          fi
+          echo "labs<<EOF" >> "$GITHUB_OUTPUT"
+          echo "$CHANGED" >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+          echo "Changed labs: $CHANGED"
+
+      - name: Checkout teacher-central (hidden tests + rubric)
+        if: steps.detect.outputs.labs != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TEACHER_REPO }}
+          token: ${{ secrets.GRADER_PAT }}
+          path: __teacher
+          persist-credentials: false
+
+      - name: Setup Node
+        if: steps.detect.outputs.labs != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install grader helper deps
+        if: steps.detect.outputs.labs != ''
+        shell: bash
+        run: |
+          mkdir -p __grader
+          cd __grader
+          npm init -y >/dev/null
+          npm install --silent js-yaml@4
+
+      - name: Grade each changed lab
+        if: steps.detect.outputs.labs != ''
+        id: grade
+        shell: bash
+        env:
+          COURSE: ${{ env.COURSE }}
+          REPO: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GRADER_PAT: ${{ secrets.GRADER_PAT }}
+          DISPATCH_REPO: ${{ env.CENTRAL_DISPATCH_REPO }}
+        run: |
+          set -e
+          mkdir -p __reports
+          while read -r LAB; do
+            [ -z "$LAB" ] && continue
+            echo "::group::Grading $LAB"
+
+            LAB_DIR="$LAB"
+            TEACHER_LAB="__teacher/courses/$COURSE/$LAB"
+
+            if [ ! -d "$LAB_DIR" ]; then
+              echo "Lab folder $LAB_DIR not found in student repo, skip"
+              echo "::endgroup::"
+              continue
+            fi
+            if [ ! -d "$TEACHER_LAB" ]; then
+              echo "Teacher folder $TEACHER_LAB not found, skip"
+              echo "::endgroup::"
+              continue
+            fi
+
+            # Copy hidden tests vao thu muc tests/ cua SV (de ngang file public test)
+            cp -r "$TEACHER_LAB/tests/." "$LAB_DIR/tests/"
+
+            # Cai dat va chay test
+            (
+              cd "$LAB_DIR"
+              npm install --no-audit --no-fund --silent || true
+              npx jest --json --outputFile=test-results.json --testTimeout=20000 || true
+            )
+
+            # Tinh diem
+            node "$GITHUB_WORKSPACE/__teacher/scripts/grade-one.mjs" \
+              --lab "$LAB" \
+              --course "$COURSE" \
+              --student-results "$LAB_DIR/test-results.json" \
+              --student-info "$LAB_DIR/student-info.json" \
+              --rubric "$TEACHER_LAB/rubric.yml" \
+              --meta "$TEACHER_LAB/meta.yml" \
+              --repo "$REPO" \
+              --commit "$COMMIT_SHA" \
+              --run-url "$RUN_URL" \
+              --out "__reports/$LAB.json"
+
+            cat "__reports/$LAB.json"
+
+            # Gui repository_dispatch ve teacher-central
+            PAYLOAD=$(cat "__reports/$LAB.json")
+            curl -sS -X POST \
+              -H "Authorization: Bearer $GRADER_PAT" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$DISPATCH_REPO/dispatches" \
+              -d "{\"event_type\":\"lab-graded\",\"client_payload\":$PAYLOAD}"
+
+            echo "::endgroup::"
+          done <<< "${{ steps.detect.outputs.labs }}"
+
+      - name: Write job summary
+        if: steps.detect.outputs.labs != ''
+        shell: bash
+        run: |
+          echo "# Ket qua cham" >> "$GITHUB_STEP_SUMMARY"
+          for f in __reports/*.json; do
+            [ -f "$f" ] || continue
+            LAB=$(basename "$f" .json)
+            SCORE=$(node -e "console.log(require('./$f').score)")
+            PASSED=$(node -e "console.log(require('./$f').passed)")
+            TOTAL=$(node -e "console.log(require('./$f').total)")
+            MSSV=$(node -e "console.log(require('./$f').mssv || '(chua dien)')")
+            echo "## $LAB" >> "$GITHUB_STEP_SUMMARY"
+            echo "- MSSV: $MSSV" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Diem: **$SCORE / 10**" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Pass: $PASSED / $TOTAL test" >> "$GITHUB_STEP_SUMMARY"
+          done
